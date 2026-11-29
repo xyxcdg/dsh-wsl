@@ -138,3 +138,28 @@ node verify.mjs --quick  :: 只测纯函数与不落盘项
 - `win_exec` 以 DSH 宿主的权限运行（通常非提权）；要管理员用专门的 admin 工具链。
 - `wsl -d X -e bash` 启动有固定开销（本机约 170-200ms/次），密集小命令建议合并成一次 `script`。
 - `/mnt/c` 上 `chmod +x` 不可靠（除非 `[automount] options=metadata`），脚本请放 WSL 原生盘。
+
+---
+
+## 九、本机推荐配置（已按此落地并实测）
+
+| 文件 | 推荐值 | 为什么 |
+|---|---|---|
+| `.wslconfig` → `[wsl2] memory` | `6GB`（宿主 16GB 时） | 2GB 时编译/装包必 OOM；6GB 留足页缓存又不动宿主 |
+| `.wslconfig` → `[wsl2] swap` | `2GB` | `swap=0` 时内存打满直接 OOM kill，连缓冲都没有 |
+| `/etc/wsl.conf` → `[interop] enabled` | `true` + `appendWindowsPath=true` | interop 会莫名失效（`binfmt_misc/WSLInterop` 消失、`cmd.exe` 报 `Exec format error`），持久化后每次重启自动恢复 |
+
+改完要 `wsl --shutdown` 才生效（会终止所有发行版里的进程 —— 本机 WSL 里若跑着 codex app-server，先确认它空闲再重启）。
+
+**2026-11-29 本机实测结果**（改配置 + `wsl --shutdown` + 重进）：
+
+```
+内存 5923MB / swap 2048MB          ← memory=6GB swap=2GB 生效
+binfmt=WSLInterop present          ← 由 [interop] enabled=true 自动接管（非手工临时注册）
+cmd.exe /c echo interop-ok → interop-ok
+PATH 里 /mnt/c 条目 40 个           ← appendWindowsPath=true 生效
+uptime 0 minutes                   ← 确认是新实例
+wsl_doctor → 13/13 全绿
+codex app-server 自动重新拉起（新 pid，Windows 侧无感）
+```
+
