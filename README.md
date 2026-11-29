@@ -1,0 +1,140 @@
+# @local/dsh-wsl — Windows ↔ WSL 双向桥
+
+让 agent 在 Windows 与 WSL 之间无缝干活：**进 WSL 执行**、**回 Windows 执行**、**路径互转**、
+**跨端搬文件（自动处理 CRLF/BOM/+x）**、**环境体检与断裂面自愈**、**改 WSL 配置**。
+
+宿主是 Windows（DSH 桌面端 / Electron），而 agent 的 shell 常常已经在 WSL 里 —— 这个插件把
+两个方向都补齐，并且把「两边看起来一样、实际不一样」的地方（编码、行尾、退出码、路径、9p）
+全部显式处理掉。
+
+---
+
+## 一、七个工具
+
+| 工具 | 干什么 | 什么时候用 |
+|---|---|---|
+| `wsl_status` | 环境快照：wsl.exe/版本/发行版/内核/内存/swap/根分区/vhdx 实占/.wslconfig，并自动点出已知坑 | 动手前先看「能不能干、坑在哪」 |
+| `wsl_sh` | 在 WSL 执行 `command` 或 `script`（base64 传入，零转义），支持 `cwd`（Windows 路径自动转 `/mnt/…`）、`user`、`env`、`stdin`、超时杀进程树 | 跑 Linux 命令、apt、python、git |
+| `win_exec` | 回 Windows 执行：`script`（PowerShell，自动 base64）/ `command`（cmd）/ `file`+`args`（直接 spawn） | 调 Windows 程序、schtasks、注册表、GUI |
+| `path_convert` | 双向路径转换 + 存在性。支持 `C:\x`、`C:/x`、`\\?\C:\x`、`/mnt/c/x`、`/home/x`、`\\wsl$\D\x`、`\\wsl.localhost\D\x`、相对路径（不猜，标 `relative`） | 给 WSL 命令准备绝对路径 / 把 WSL 报错里的路径翻回 Windows |
+| `file_bridge` | `inspect`（大小/行尾/BOM/二进制/+x）、`read`、`write`（`eol=lf\|crlf`、`bom`、`executable`）、`copy`（两端 sha256）、`hash`、`ls` | 跨端搬文件、修 CRLF 脚本、写 .sh 并 chmod +x |
+| `wsl_doctor` | 13 项断裂面诊断 + `fix:true` 自愈（注册 WSLInterop，修完重新探测回读） | 命令找不到 / 乱码 / 没权限 / 连不上 / 慢 |
+| `wsl_config` | 读写 `.wslconfig`（只改指定键、其它保留、自动备份）、读写 `/etc/wsl.conf`、`wsl --shutdown` | 调内存/swap/网络/挂载、修 interop 持久化 |
+
+---
+
+## 二、这一版专门解决的真问题（都是本机实测出来的）
+
+1. **`wsl.exe` 输出是 UTF-16LE** —— 按 utf8 读得到 NUL 交错乱码（不报错，静默乱码）。
+   `lib/proc.js` 的 `decodeOutput` 按 BOM + 零字节比例判定。
+2. **`wsl` 不加 `-e` 时 `$?`/`$VAR` 会被外层 shell 吃掉** —— 退出码恒 0，看起来"成功"。
+   本插件固定 `wsl -d X -e bash -lc '<cmd>'`，退出码真透传（实测 `exit 7` → 7）。
+3. **Windows 命令行里的引号转义是灾难** —— 脚本一律 base64 传进 WSL，PowerShell 一律
+   `-EncodedCommand`。中文、`"`、`` ` ``、`$`、换行全都零转义（实测通过）。
+4. **PowerShell 的 stderr 会变成 CLIXML**（`#< CLIXML … <Objs …>`）—— 加 `-OutputFormat Text`。
+5. **CRLF 的 `.sh` 不是"报 bad interpreter"那么简单** —— 实测报的是
+   `cannot execute: required file not found`（因为 `#!/bin/bash\r` 找不到解释器），
+   比 bad interpreter 更隐蔽。`file_bridge` 的 `eol:lf` 直接修掉。
+6. **`write` 传 `undefined` 会把文件清空且看起来成功** —— 已改成硬拒绝（要清空必须显式传 `""`）。
+7. **WSL `interop` 会莫名失效**（`/proc/sys/fs/binfmt_misc/WSLInterop` 不见，
+   `cmd.exe` 报 `Exec format error`）—— `wsl_doctor fix:true` 临时注册 + 实测 `cmd.exe` 回读；
+   `wsl_config target=wslconf` 写 `[interop] enabled=true` 做持久化。
+8. **同步 `spawn` 会冻住 GUI**（历史事故：3 次 `execSync(powershell)` ≈ 10 秒主线程阻塞）
+   —— 全部异步 `spawn`，且必挂 `'error'` 监听（否则 ENOENT 变 uncaughtException → 宿主退出）。
+9. **`/mnt/c` 是 9p**：没有 inotify、`du` 的 st_blocks 是假值（要用 `--apparent-size`）、
+   大量小文件慢。`wsl_doctor` 会把文件系统类型和性能建议一起报出来。
+
+---
+
+## 三、装 / 卸
+
+```bat
+:: 装到 desktop（默认）
+node install.mjs
+:: desktop + headless（QQ 机器人那套）
+node install.mjs --profile all
+:: 卸
+node install.mjs --profile all --uninstall
+```
+
+安装做三件事，缺一不生效：`node_modules/@local/dsh-wsl` junction、profile `dependencies`
+加 `link:`、profile `dsh.profile.bundles` 加包名。每一步都回读校验，`package.json` 改动先备份
+（`.bak-dshwsl-<时间戳>`）再原子替换（临时文件 + rename）。
+
+> `lib/*.js` **不会**被 dsh-hmr 热重载（只有入口会）。所以改 lib 后：
+> 要么重启 DSH，要么用 `bin/cli.mjs` 直接验证同一套代码。
+
+---
+
+## 四、不启动 DSH 也能测（调试主路径）
+
+```bat
+node bin/cli.mjs status
+node bin/cli.mjs sh "uname -a && whoami"
+node bin/cli.mjs sh '{"script":"cd /tmp && ls | head","timeoutMs":20000}'
+node bin/cli.mjs script .\x.sh --cwd /root
+node bin/cli.mjs win "Get-Date; '中文'"
+node bin/cli.mjs path "C:\Users\33848" /root /mnt/c/Windows
+node bin/cli.mjs file inspect "C:\Users\33848\.wslconfig"
+node bin/cli.mjs doctor --fix
+node bin/cli.mjs config wslconfig read
+```
+
+全量自测（91 项，真跑 WSL 与 Windows 命令）：
+
+```bat
+node verify.mjs          :: 全量，约 20-30 秒
+node verify.mjs --quick  :: 只测纯函数与不落盘项
+```
+
+覆盖：路径转换 20 项、输出解码 4 项、Windows 侧 10 项、WSL 侧 15 项、文件桥 15 项、
+配置读写 6 项（含"写完必须原样还原"）、诊断 8 项、工具定义 13 项。
+判据都是「结果」不是「没报错」：退出码真透传、中文逐字符往返、CRLF 逐字节看、超时真杀进程。
+
+---
+
+## 五、HTTP 面（面板同源用）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/dsh-wsl/api/status` | 同 `wsl_status` 文本 |
+| GET | `/dsh-wsl/api/doctor` | 只读诊断 |
+| GET | `/dsh-wsl/api/config` | 插件配置 + 目录 |
+| POST | `/dsh-wsl/api/doctor` | `{fix:true}` 自愈（需头 `X-DSH-WSL: 1`） |
+| POST | `/dsh-wsl/api/shutdown` | `wsl --shutdown`（需头 `X-DSH-WSL: 1`） |
+
+写操作要求自定义头，挡掉「任意网页顺手 POST 到本地端口」。
+
+---
+
+## 六、插件自己的配置
+
+`state/config.json`（每次调用重读磁盘，改完即生效，不用重启）：
+
+```json
+{ "distro": "", "timeoutMs": 120000, "loginShell": true, "writeLog": true }
+```
+
+环境变量覆盖：`DSH_WSL_DISTRO`、`DSH_WSL_TIMEOUT_MS`。
+日志：`logs/dsh-wsl.log`（每次 wsl_sh / win_exec / doctor 一行）。
+
+---
+
+## 七、回滚
+
+| 改了 | 回滚 |
+|---|---|
+| profile 安装 | `node install.mjs --profile all --uninstall`（或用 `.bak-dshwsl-*` 还原 package.json） |
+| `.wslconfig` | `wsl_config` 自动留 `.bak-<时间戳>`；或手工改回 |
+| `/etc/wsl.conf` | `wsl_config` 自动留 `/etc/wsl.conf.bak-<时间戳>` |
+| `file_bridge write` 覆盖的文件 | 自动留同名 `.bak-<时间戳>` |
+
+---
+
+## 八、已知边界
+
+- 需要 `wsl.exe`（没装 WSL 的机器上 `wsl_status` 会明确报「没装」并给安装命令）。
+- `~` 路径依赖发行版用户，Windows 侧无法解析 —— `path_convert` 会如实标 `wsl-tilde` 不猜。
+- `win_exec` 以 DSH 宿主的权限运行（通常非提权）；要管理员用专门的 admin 工具链。
+- `wsl -d X -e bash` 启动有固定开销（本机约 170-200ms/次），密集小命令建议合并成一次 `script`。
+- `/mnt/c` 上 `chmod +x` 不可靠（除非 `[automount] options=metadata`），脚本请放 WSL 原生盘。

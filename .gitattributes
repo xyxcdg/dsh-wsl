@@ -1,0 +1,7 @@
+# 全部按 LF 入库（WSL 侧脚本尤其不能带 CR，否则 "cannot execute: required file not found"）
+* text=auto eol=lf
+
+# 二进制/不参与行尾归一
+*.png binary
+*.jpg binary
+*.ico binary

@@ -1,0 +1,29 @@
+{
+  "name": "@local/dsh-wsl",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Windows ↔ WSL 双向桥：在 WSL 里执行、回 Windows 执行、路径互转、跨端文件搬运（自动处理 CRLF/BOM/+x）、环境体检与断裂面诊断修复、.wslconfig / wsl.conf 读写。",
+  "type": "module",
+  "bin": {
+    "dsh-wsl": "./bin/cli.mjs"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./cli": "./bin/cli.mjs",
+    "./lib/*": "./lib/*"
+  },
+  "files": [
+    "index.js",
+    "bin/cli.mjs",
+    "lib/*.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" }
+  },
+  "scripts": {
+    "verify": "node verify.mjs",
+    "cli": "node bin/cli.mjs"
+  }
+}

@@ -1,0 +1,3 @@
+- insert:
+    - id: dsh-wsl
+      name: '@local/dsh-wsl'

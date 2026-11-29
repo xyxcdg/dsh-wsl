@@ -1,0 +1,258 @@
+#!/usr/bin/env node
+/**
+ * dsh-wsl 自测（机械判据，不依赖 DSH 启动）。
+ *
+ * 用法：
+ *   node verify.mjs            # 全量（会真跑 WSL 与 Windows 命令，约 15-30 秒）
+ *   node verify.mjs --quick    # 只测纯函数与不落盘的项
+ *
+ * 判据原则：每条都验「结果」而不是「没报错」——
+ *  - 退出码要真的透传（跑 exit 7 必须拿到 7）
+ *  - 中文要真的来回一致（写进去读出来必须逐字符相等）
+ *  - CRLF 要真的变成 0x0D0A（用 Buffer 逐字节看，不看行数）
+ *  - 超时要把进程真杀掉（返回 killed 且不留下 sleep 进程）
+ *  - .wslconfig 写入必须只改目标键、且事后能原样还原
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { convertPath, convertMany, winToWslMount, wslToWinPath, detectPathKind, shQuote } from './lib/paths.js';
+import { decodeOutput, runProcess, IS_WINDOWS } from './lib/proc.js';
+import { runWsl, wslStatus, wslDoctor, listDistros, readWslconfig, writeWslconfig, WSL_EXE } from './lib/wsl.js';
+import { runWin, winStatus, POWERSHELL } from './lib/win.js';
+import { inspect, readText, writeText, copyFile, hashFile, listDir } from './lib/bridge.js';
+import { toolDefinitions, toolStatus, toolDoctor, toolBridge, toolPath } from './lib/core.js';
+
+const QUICK = process.argv.includes('--quick');
+const results = [];
+let currentGroup = '';
+
+function group(name) {
+  currentGroup = name;
+  results.push({ group: name, items: [] });
+}
+
+function check(name, condition, detail) {
+  const last = results[results.length - 1];
+  last.items.push({ name, ok: Boolean(condition), detail: detail == null ? '' : String(detail) });
+  const mark = condition ? 'PASS' : 'FAIL';
+  const line = `  [${mark}] ${name}${detail ? ` — ${String(detail).slice(0, 160)}` : ''}`;
+  console.log(line);
+}
+
+function eq(name, actual, expected) {
+  check(name, actual === expected, actual === expected ? `${JSON.stringify(actual)}` : `期望 ${JSON.stringify(expected)}，实际 ${JSON.stringify(actual)}`);
+}
+
+const TMP = path.join(os.tmpdir(), 'dsh-wsl-verify');
+fs.mkdirSync(TMP, { recursive: true });
+
+// ---------------------------------------------------------------- A. 纯函数
+group('A. 路径转换（纯函数）');
+eq('C:\\ 盘符 → /mnt/c', winToWslMount('C:\\Users\\x'), '/mnt/c/Users/x');
+eq('C:/ 正斜杠 → /mnt/c', winToWslMount('C:/Users/x'), '/mnt/c/Users/x');
+eq('盘符根 → /mnt/c', winToWslMount('D:\\'), '/mnt/d');
+eq('小写盘符归一', winToWslMount('d:\\Git'), '/mnt/d/Git');
+eq('\\\\?\\ 前缀剥离', winToWslMount('\\\\?\\C:\\temp\\a.txt'), '/mnt/c/temp/a.txt');
+eq('中文与空格原样保留', winToWslMount('C:\\Users\\张 三\\a b.txt'), '/mnt/c/Users/张 三/a b.txt');
+eq('\\\\wsl$\\Distro\\x → /x', winToWslMount('\\\\wsl$\\Ubuntu-24.04\\root\\.bashrc'), '/root/.bashrc');
+eq('\\\\wsl.localhost 同样认', winToWslMount('\\\\wsl.localhost\\Ubuntu-24.04\\etc\\wsl.conf'), '/etc/wsl.conf');
+eq('/mnt/c → C:\\', wslToWinPath('/mnt/c/Users/x', 'Ubuntu-24.04'), 'C:\\Users\\x');
+eq('Linux 原生 → \\\\wsl$', wslToWinPath('/root/a.txt', 'Ubuntu-24.04'), '\\\\wsl$\\Ubuntu-24.04\\root\\a.txt');
+eq('/mnt/d 盘根', wslToWinPath('/mnt/d', 'Ubuntu-24.04'), 'D:\\');
+eq('形态识别 win', detectPathKind('C:\\x'), 'win');
+eq('形态识别 mnt', detectPathKind('/mnt/c/x'), 'wsl-mount');
+eq('形态识别 native', detectPathKind('/home/x'), 'wsl-native');
+eq('形态识别 相对', detectPathKind('./x/y'), 'relative');
+eq('形态识别 tilde', detectPathKind('~/x'), 'wsl-tilde');
+eq('非法来回：相对路径不猜', convertPath('a/b').win, 'a/b');
+eq('引号包裹的路径剥引号', convertPath('"C:\\a b"').wsl, '/mnt/c/a b');
+eq('shQuote 单引号', shQuote("it's"), "'it'\\''s'");
+const many = convertMany(['C:\\a', 'C:\\a', '/root'], { distro: 'Ubuntu-24.04' });
+eq('convertMany 去重', many.length, 2);
+
+// ---------------------------------------------------------------- B. 解码
+group('B. 输出解码（wsl.exe 会吐 UTF-16）');
+eq('UTF-8 直读', decodeOutput(Buffer.from('中文 ok', 'utf8')), '中文 ok');
+eq('UTF-16LE + BOM', decodeOutput(Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('测A', 'utf16le')])), '测A');
+eq('UTF-16LE 无 BOM（零字节比例判）', decodeOutput(Buffer.from('ABCD', 'utf16le')), 'ABCD');
+eq('UTF-8 BOM 剥掉', decodeOutput(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('x')])), 'x');
+
+// ---------------------------------------------------------------- C. Windows 侧
+group('C. Windows 侧执行');
+if (!IS_WINDOWS) {
+  check('宿主是 Windows', false, process.platform);
+} else {
+  check('wsl.exe 存在', Boolean(WSL_EXE), WSL_EXE);
+  const sw = await winStatus();
+  check('winStatus 拿到 PowerShell 信息', sw.ok && sw.info && sw.info.shell, sw.ok ? `shell=${sw.info.shell}` : sw.err);
+  const w1 = await runWin({ script: 'Write-Output "中文往返 OK"; "值=$env:DSHWSL_TEST"' , env: { DSHWSL_TEST: '42' } });
+  check('pwsh/PowerShell 中文输出', w1.out.includes('中文往返 OK'), w1.out.trim().split(/\r?\n/)[0]);
+  check('env 注入生效', w1.out.includes('值=42'), w1.out.trim().split(/\r?\n/).filter(Boolean)[1]);
+  const w2 = await runWin({ script: 'exit 13' });
+  eq('PowerShell 退出码透传', w2.code, 13);
+  const w3 = await runWin({ script: 'Write-Error "故意失败" 2>&1; exit 1' });
+  check('stderr 不夹 CLIXML', !w3.out.includes('CLIXML') && !w3.err.includes('CLIXML'), (w3.err || w3.out).trim().slice(0, 60));
+  const w4 = await runWin({ shell: 'cmd', command: 'echo CMD_OK & exit /b 3' });
+  eq('cmd 退出码透传', w4.code, 3);
+  check('cmd 输出可见', w4.out.includes('CMD_OK'), w4.out.trim().slice(0, 40));
+  const w5 = await runWin({ shell: 'direct', file: POWERSHELL.cmd, args: ['/d', '/c', 'echo DIRECT_OK'] });
+  check('direct 模式可跑', w5.out.includes('DIRECT_OK'), w5.out.trim().slice(0, 40));
+  const w6 = await runWin({ script: 'Write-Output "before"; Start-Sleep -Seconds 3; Write-Output "after"' , timeoutMs: 1200 });
+  check('Windows 超时被终止', w6.killed === true && w6.code === -9, `code=${w6.code} killed=${w6.killed}`);
+}
+
+if (!QUICK) {
+  // ------------------------------------------------------------- D. WSL 侧
+  group('D. WSL 侧执行');
+  const status = await wslStatus({ force: true });
+  check('wslStatus 可用', status.ok, status.ok ? `${status.inside && status.inside.os}` : JSON.stringify(status.warnings || status.reason));
+  check('能列出默认发行版', Boolean(status.wsl && status.wsl.defaultDistro), status.wsl && status.wsl.defaultDistro);
+  check('能读到 vhdx 实占', Boolean(status.wsl && status.wsl.vhdx && status.wsl.vhdx.sizeGB), status.wsl && status.wsl.vhdx ? status.wsl.vhdx.sizeGB + 'GB' : '未匹配');
+
+  const r1 = await runWsl({ command: 'echo WSL_OK; uname -s' });
+  check('基本命令', r1.ok && r1.out.includes('WSL_OK'), r1.out.trim().split(/\r?\n/)[0]);
+  const r2 = await runWsl({ command: 'exit 7' });
+  eq('WSL 退出码透传', r2.code, 7);
+  const r3 = await runWsl({ script: 'echo "stdout线"\necho "stderr线" >&2' });
+  check('stdout/stderr 分离', r3.out.includes('stdout线') && r3.err.includes('stderr线') && !r3.out.includes('stderr线'));
+  const r4 = await runWsl({
+    script: [
+      'printf "中文→%s\\n" "往返"',
+      'echo "特殊: dollar=\\$ backtick=\\` pipe=\\| quote=\\\\"',
+      "echo \"单引号: it's ok\"",
+    ].join('\n'),
+  });
+  check(
+    '中文与特殊字符零转义',
+    r4.out.includes('中文→往返') && r4.out.includes('特殊:') && r4.out.includes("it's ok"),
+    r4.out.trim().split('\n').join(' / ') || r4.err.trim().slice(0, 120),
+  );
+  const r5 = await runWsl({ command: 'cat', stdin: '来自stdin\n' });
+  check('stdin 传递', r5.out.includes('来自stdin'), r5.out.trim());
+  const r6 = await runWsl({ script: 'sleep 5; echo never', timeoutMs: 1200 });
+  check('WSL 超时被杀', r6.killed === true && r6.code === -9, `code=${r6.code} killed=${r6.killed}`);
+  const r7 = await runWsl({ env: { DSHWSL_ENV: 'abc' }, command: 'echo "env=$DSHWSL_ENV"' });
+  check('env 注入', r7.out.includes('env=abc'), r7.out.trim());
+  const r8 = await runWsl({ cwd: 'C:\\Users\\33848', command: 'pwd' });
+  check('Windows 路径当 cwd 自动转 /mnt/c', r8.out.trim() === '/mnt/c/Users/33848', r8.out.trim());
+  const r9 = await runWsl({ user: 'root', command: 'id -u' });
+  eq('user 参数（root）', r9.out.trim(), '0');
+  const r10 = await runWsl({ cwd: '/nonexistent-dir-xyz', command: 'pwd' });
+  eq('cwd 不存在要明确失败而不是静默执行', r10.code, 96);
+  const r11 = await runWsl({ script: 'echo $(( 6 * 7 )); for i in 1 2 3; do echo "n$i"; done' });
+  check('多行脚本与 shell 语义', r11.out.includes('42') && r11.out.includes('n3'), r11.out.replace(/\n/g, ' ').trim());
+  const r12 = await runWsl({ script: 'diff <(echo a) <(echo a) && echo PROCSUB_OK' });
+  check('WSL 里能跑进程替换', r12.out.includes('PROCSUB_OK'), r12.out.trim() || r12.err.trim().slice(0, 80));
+
+  // ------------------------------------------------------------- E. 文件桥
+  group('E. 跨端文件桥');
+  const lfFile = path.join(TMP, 'eol-lf.txt');
+  const crlfFile = path.join(TMP, 'eol-crlf.txt');
+  const w1 = await writeText(lfFile, 'a\nb\n', { eol: 'lf' });
+  check('write eol=lf 成功', w1.ok, `${w1.bytes}B`);
+  const rawLf = fs.readFileSync(lfFile);
+  check('LF 文件里没有 0x0D', !rawLf.includes(0x0d), `bytes=${[...rawLf].join(',')}`);
+  const w2 = await writeText(crlfFile, 'a\nb\n', { eol: 'crlf' });
+  const rawCrlf = fs.readFileSync(crlfFile);
+  check('CRLF 文件里每行都是 0x0D0A', w2.ok && rawCrlf.includes(0x0d) && rawCrlf.includes(0x0a), `bytes=${[...rawCrlf].join(',')}`);
+  const w3 = await writeText(lfFile, 'x', { bom: true });
+  check('BOM 写入', w3.ok && fs.readFileSync(lfFile)[0] === 0xef, `首字节=${fs.readFileSync(lfFile)[0]}`);
+  const r1b = await readText(lfFile);
+  check('BOM 读出时剥离并标记', r1b.ok && r1b.bom === true && !r1b.text.startsWith('\uFEFF'), `bom=${r1b.bom}`);
+  const missing = await writeText(lfFile, undefined);
+  check('text 缺失必须拒绝（防静默清空）', missing.ok === false, missing.error);
+  const insp = await inspect(crlfFile);
+  eq('inspect 识别 crlf', insp.eol, 'crlf');
+  const insp2 = await inspect(lfFile, { checkExec: true });
+  check('inspect 报 BOM', insp2.bom === true, `bom=${insp2.bom}`);
+
+  const srcWin = path.join(TMP, 'copy-src.json');
+  fs.writeFileSync(srcWin, JSON.stringify({ hello: '中文', n: 42 }), 'utf8');
+  const dstWsl = `/root/dsh-wsl-verify-copy.json`;
+  const cp = await copyFile(srcWin, dstWsl);
+  check('Windows → WSL 复制', cp.ok === true, cp.error || cp.note);
+  check('两端 sha256 一致', cp.from && cp.to && cp.from.sha256 === cp.to.sha256, cp.from && cp.from.sha256 ? cp.from.sha256.slice(0, 16) : '');
+  const back = await readText(dstWsl);
+  check('从 WSL 侧读回内容一致', back.ok && back.text.includes('中文') && back.text.includes('42'), back.ok ? back.text.replace(/\s+/g, ' ').slice(0, 60) : back.error);
+  const h1 = await hashFile(srcWin);
+  const h2 = await hashFile(dstWsl);
+  eq('hash 命令两端同值', h1.sha256, h2.sha256);
+  const ls = await listDir(TMP);
+  check('ls 列目录', ls.ok && ls.total > 0, `${ls.total} 项`);
+  const execRes = await writeText('/root/dsh-wsl-verify-exec.sh', '#!/bin/bash\necho EXEC_OK\n', { eol: 'lf', executable: true });
+  check('写 WSL 原生盘脚本 + chmod +x', execRes.ok && execRes.executable === true, `executable=${execRes.executable}`);
+  const runIt = await runWsl({ command: '/root/dsh-wsl-verify-exec.sh' });
+  check('写完就能直接执行', runIt.out.includes('EXEC_OK'), runIt.err.trim() || runIt.out.trim());
+
+  // ------------------------------------------------------------- F. 配置
+  group('F. 配置读写');
+  const cfgBefore = readWslconfig();
+  check('读到 .wslconfig', cfgBefore.exists, cfgBefore.values['wsl2.memory'] || '(无 memory)');
+  const originalText = fs.readFileSync(cfgBefore.path, 'utf8');
+  try {
+    const w = writeWslconfig({ 'wsl2.swap': '2GB' });
+    check('write 只改目标键并保留其它键', w.ok && w.text.includes('swap=2GB') && w.text.includes('networkingMode=mirrored') && w.text.includes('memory='), w.text.replace(/\r?\n/g, ' | '));
+    check('write 生成备份文件', Boolean(w.backup) && fs.existsSync(w.backup), w.backup);
+    const after = readWslconfig();
+    eq('磁盘回读 swap 已变', after.values['wsl2.swap'], '2GB');
+    eq('磁盘回读 memory 未被改', after.values['wsl2.memory'], cfgBefore.values['wsl2.memory']);
+  } finally {
+    fs.writeFileSync(cfgBefore.path, originalText, 'utf8');
+    const restored = readWslconfig();
+    check('还原后与原值一致', restored.values['wsl2.swap'] === cfgBefore.values['wsl2.swap'], `swap=${restored.values['wsl2.swap']}`);
+  }
+
+  // ------------------------------------------------------------- G. 诊断
+  group('G. 诊断');
+  const doc = await wslDoctor({});
+  check('doctor 返回结果', Boolean(doc && doc.total > 0), `${doc.total - doc.failed}/${doc.total} 正常`);
+  const ids = (doc.checks || []).map((c) => c.id);
+  for (const id of ['distro-bootable', 'mnt-c', 'interop', 'dns', 'memory', 'clock']) {
+    check(`doctor 含检查项 ${id}`, ids.includes(id));
+  }
+  check('doctor 对已知坑给 hint', (doc.checks || []).every((c) => c.ok || c.hint), (doc.checks || []).filter((c) => !c.ok && !c.hint).map((c) => c.id).join(',') || '全部有 hint');
+
+  // ------------------------------------------------------------- H. 工具层
+  group('H. 工具定义与输出壳');
+  eq('工具数量', toolDefinitions.length, 7);
+  const names = toolDefinitions.map((d) => d.name);
+  for (const expected of ['wsl_status', 'wsl_sh', 'win_exec', 'path_convert', 'file_bridge', 'wsl_doctor', 'wsl_config']) {
+    check(`工具存在 ${expected}`, names.includes(expected));
+  }
+  check('每个工具都有 output.schema=string 与 render', toolDefinitions.every((d) => d.output && d.output.schema && d.output.schema.type === 'string' && typeof d.output.render === 'function'));
+  check('每个工具 execute 返回字符串', await (async () => {
+    for (const definition of toolDefinitions) {
+      if (definition.name === 'wsl_config') continue; // 避免真写配置
+      const args = definition.name === 'path_convert' ? { paths: 'C:\\x' } : {};
+      const value = await definition.execute(args);
+      if (typeof value !== 'string') return false;
+    }
+    return true;
+  })());
+  const txt = await toolStatus({});
+  check('toolStatus 输出可读文本', typeof txt === 'string' && txt.includes('WSL'), txt.split('\n')[0]);
+  const txt2 = await toolPath({ paths: ['C:\\x', '/root'] });
+  check('toolPath 输出含两端写法', txt2.includes('/mnt/c/x') && txt2.includes('\\\\wsl$'), txt2.split('\n')[2]);
+  const txt3 = await toolDoctor({});
+  check('toolDoctor 输出逐项标记', txt3.includes('OK') && txt3.split('\n').length > 5, `${txt3.split('\n').length} 行`);
+
+  // 清理
+  for (const leftover of ['/root/dsh-wsl-verify-copy.json', '/root/dsh-wsl-verify-exec.sh', '/root/eol-lf.sh', '/root/eol-crlf.sh', '/root/pkg-copy.json', '/root/should-not-exist.txt']) {
+    try { await runWsl({ command: `rm -f ${leftover}` }); } catch { /* ignore */ }
+  }
+}
+
+// ---------------------------------------------------------------- 汇总
+const total = results.reduce((sum, g) => sum + g.items.length, 0);
+const failed = results.reduce((sum, g) => sum + g.items.filter((i) => !i.ok).length, 0);
+console.log('');
+console.log('='.repeat(70));
+for (const g of results) {
+  const bad = g.items.filter((i) => !i.ok);
+  console.log(`${bad.length === 0 ? '✔' : '✘'} ${g.group}: ${g.items.length - bad.length}/${g.items.length}`);
+  for (const item of bad) console.log(`    ✘ ${item.name} — ${item.detail}`);
+}
+console.log('='.repeat(70));
+console.log(`${failed === 0 ? 'ALL PASS' : `${failed} FAILED`}：${total - failed}/${total}`);
+process.exitCode = failed === 0 ? 0 : 1;

@@ -1,0 +1,17 @@
+# 运行时产物（插件自己会重建：core.js 启动时 mkdirSync）
+state/
+logs/
+*.log
+
+# 备份与临时
+*.bak-*
+*.tmp-*
+.tmp/
+node_modules/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
