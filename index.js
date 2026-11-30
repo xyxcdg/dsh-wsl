@@ -1,8 +1,8 @@
 /**
  * Host half of @local/dsh-wsl —— Windows ↔ WSL 双向桥。
  *
- * 注册 7 个工具（wsl_status / wsl_sh / win_exec / path_convert / file_bridge /
- * wsl_doctor / wsl_config），并把同样能力挂到 /dsh-wsl/api/* 供面板同源读取。
+ * 注册 8 个工具（wsl_status / wsl_sh / win_exec / path_convert / file_bridge /
+ * wsl_doctor / wsl_config / wsl_job），并把同样能力挂到 /dsh-wsl/api/* 供面板同源读取。
  * 全部逻辑在 ./lib/*.js（纯 ESM、零依赖），所以 `node bin/cli.mjs` 与
  * `node verify.mjs` 能在不启动 DSH 的情况下测同一套代码 —— 调试不必反复重启宿主。
  */
@@ -34,7 +34,10 @@ function readBody(req) {
     req.on('data', (chunk) => {
       raw += chunk.toString();
       if (raw.length > 200000) {
-        reject(new Error('body too large'));
+        // 413 而不是 500：请求体过大是客户端问题，不该报成服务端错误
+        const err = new Error('body too large');
+        err.statusCode = 413;
+        reject(err);
         req.destroy();
       }
     });
@@ -82,7 +85,8 @@ async function handle(req, res) {
     sendJson(res, 404, { ok: false, error: `unknown route: ${req.method} ${route}` });
   } catch (error) {
     log('route-fail', `${req.method} ${route}: ${String((error && error.stack) || error)}`);
-    sendJson(res, 500, { ok: false, error: String((error && error.message) || error) });
+    const status = (error && error.statusCode) || 500;
+    sendJson(res, status, { ok: false, error: String((error && error.message) || error) });
   }
 }
 

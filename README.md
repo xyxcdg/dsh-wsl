@@ -9,12 +9,13 @@
 
 ---
 
-## 一、七个工具
+## 一、八个工具
 
 | 工具 | 干什么 | 什么时候用 |
 |---|---|---|
 | `wsl_status` | 环境快照：wsl.exe/版本/发行版/内核/内存/swap/根分区/vhdx 实占/.wslconfig，并自动点出已知坑 | 动手前先看「能不能干、坑在哪」 |
-| `wsl_sh` | 在 WSL 执行 `command` 或 `script`（base64 传入，零转义），支持 `cwd`（Windows 路径自动转 `/mnt/…`）、`user`、`env`、`stdin`、超时杀进程树 | 跑 Linux 命令、apt、python、git |
+| `wsl_sh` | 在 WSL 执行 `command` 或 `script`（base64 传入，零转义），支持 `cwd`（Windows 路径自动转 `/mnt/…`）、`user`、`env`、`stdin`、超时杀进程树；`background:true` 转后台任务（返回 jobId）；输出过长时 `maxChars`+`tail` 只回切片、全量落盘并给分页读取指引 | 跑 Linux 命令、apt、python、git、长任务 |
+| `wsl_job` | 管理 `wsl_sh` 的后台任务：`action=list`（默认）/`status`/`tail`/`kill`，`jobId` 指定目标，`maxChars`+`tail` 控制回显 | 查后台进度、看输出尾部、终止长任务 |
 | `win_exec` | 回 Windows 执行：`script`（PowerShell，自动 base64）/ `command`（cmd）/ `file`+`args`（直接 spawn） | 调 Windows 程序、schtasks、注册表、GUI |
 | `path_convert` | 双向路径转换 + 存在性。支持 `C:\x`、`C:/x`、`\\?\C:\x`、`/mnt/c/x`、`/home/x`、`\\wsl$\D\x`、`\\wsl.localhost\D\x`、相对路径（不猜，标 `relative`） | 给 WSL 命令准备绝对路径 / 把 WSL 报错里的路径翻回 Windows |
 | `file_bridge` | `inspect`（大小/行尾/BOM/二进制/+x）、`read`、`write`（`eol=lf\|crlf`、`bom`、`executable`）、`copy`（两端 sha256）、`hash`、`ls` | 跨端搬文件、修 CRLF 脚本、写 .sh 并 chmod +x |
@@ -43,6 +44,15 @@
    —— 全部异步 `spawn`，且必挂 `'error'` 监听（否则 ENOENT 变 uncaughtException → 宿主退出）。
 9. **`/mnt/c` 是 9p**：没有 inotify、`du` 的 st_blocks 是假值（要用 `--apparent-size`）、
    大量小文件慢。`wsl_doctor` 会把文件系统类型和性能建议一起报出来。
+10. **发行版名不能写死** —— 旧版把 `Ubuntu-24.04` 硬编码在五处，换台机器就整盘失效。
+    现在统一走 `lib/distro.js`：`DSH_WSL_DISTRO`/`WSL_DISTRO` 环境变量 → `wsl -l -q` 自动探测
+    （60 秒缓存）→ 兜底常量；任何一步失败都不抛，只降级。
+11. **退出码带语义**：`toolSh`/`toolWin`/`wsl_job` 的头部把 `-1/-2/-9/96/126/127/130/137`
+    翻成人话（如 `96 → 工作目录不存在或无法进入`），`exit 0` 不加噪声。看日志/回显不用再背码表。
+12. **超大请求体是客户端问题，不是服务端错误** —— HTTP 路由的 `readBody` 超过 200000 字节直接
+    回 **413**（而非 500），并主动断开，避免一个坏请求把面板拖住。
+13. **日志写 9p 不能同步阻塞** —— `log()` 改成 `fs.appendFile` fire-and-forget（`O_APPEND`
+    单次写原子），密集调用不再卡事件循环。
 
 ---
 
@@ -80,7 +90,7 @@ node bin/cli.mjs doctor --fix
 node bin/cli.mjs config wslconfig read
 ```
 
-全量自测（91 项，真跑 WSL 与 Windows 命令）：
+全量自测（104 项，真跑 WSL 与 Windows 命令）：
 
 ```bat
 node verify.mjs          :: 全量，约 20-30 秒
@@ -88,7 +98,8 @@ node verify.mjs --quick  :: 只测纯函数与不落盘项
 ```
 
 覆盖：路径转换 20 项、输出解码 4 项、Windows 侧 10 项、WSL 侧 15 项、文件桥 15 项、
-配置读写 6 项（含"写完必须原样还原"）、诊断 8 项、工具定义 13 项。
+配置读写 6 项（含"写完必须原样还原"）、诊断 8 项、工具定义与输出壳 14 项、
+发行版解析 / 退出码语义 / 请求体上限 12 项。
 判据都是「结果」不是「没报错」：退出码真透传、中文逐字符往返、CRLF 逐字节看、超时真杀进程。
 
 ---
@@ -103,7 +114,7 @@ node verify.mjs --quick  :: 只测纯函数与不落盘项
 | POST | `/dsh-wsl/api/doctor` | `{fix:true}` 自愈（需头 `X-DSH-WSL: 1`） |
 | POST | `/dsh-wsl/api/shutdown` | `wsl --shutdown`（需头 `X-DSH-WSL: 1`） |
 
-写操作要求自定义头，挡掉「任意网页顺手 POST 到本地端口」。
+写操作要求自定义头，挡掉「任意网页顺手 POST 到本地端口」。请求体上限 200000 字节，超限回 413。
 
 ---
 
@@ -116,6 +127,8 @@ node verify.mjs --quick  :: 只测纯函数与不落盘项
 ```
 
 环境变量覆盖：`DSH_WSL_DISTRO`、`DSH_WSL_TIMEOUT_MS`。
+发行版解析优先级：`distro` 配置/参数 → `DSH_WSL_DISTRO`/`WSL_DISTRO` → `wsl -l -q` 探测到的默认
+发行版（缓存 60 秒，`DSH_WSL_DISTRO_CACHE_MS` 可调）→ 兜底常量 `Ubuntu-24.04`。
 日志：`logs/dsh-wsl.log`（每次 wsl_sh / win_exec / doctor 一行）。
 
 ---
@@ -138,6 +151,8 @@ node verify.mjs --quick  :: 只测纯函数与不落盘项
 - `win_exec` 以 DSH 宿主的权限运行（通常非提权）；要管理员用专门的 admin 工具链。
 - `wsl -d X -e bash` 启动有固定开销（本机约 170-200ms/次），密集小命令建议合并成一次 `script`。
 - `/mnt/c` 上 `chmod +x` 不可靠（除非 `[automount] options=metadata`），脚本请放 WSL 原生盘。
+- 有意不提供 `wsl --import/--export/--mount/--compact` 这类生命周期操作：它们会静默改动
+  发行版磁盘（删除/覆盖 vhdx），不适合放进一个「随口就能调」的工具面；需要时用 `wsl_sh` 显式跑。
 
 ---
 

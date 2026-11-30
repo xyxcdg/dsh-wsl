@@ -16,12 +16,15 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
 import { convertPath, convertMany, winToWslMount, wslToWinPath, detectPathKind, shQuote } from './lib/paths.js';
 import { decodeOutput, runProcess, IS_WINDOWS } from './lib/proc.js';
 import { runWsl, wslStatus, wslDoctor, listDistros, readWslconfig, writeWslconfig, WSL_EXE } from './lib/wsl.js';
 import { runWin, winStatus, POWERSHELL } from './lib/win.js';
 import { inspect, readText, writeText, copyFile, hashFile, listDir } from './lib/bridge.js';
-import { toolDefinitions, toolStatus, toolDoctor, toolBridge, toolPath } from './lib/core.js';
+import { toolDefinitions, toolStatus, toolDoctor, toolBridge, toolPath, exitReason } from './lib/core.js';
+import { defaultDistroSync, envDistro, FALLBACK_DISTRO } from './lib/distro.js';
+import { apply } from './index.js';
 
 const QUICK = process.argv.includes('--quick');
 const results = [];
@@ -215,9 +218,9 @@ if (!QUICK) {
 
   // ------------------------------------------------------------- H. 工具层
   group('H. 工具定义与输出壳');
-  eq('工具数量', toolDefinitions.length, 7);
+  eq('工具数量', toolDefinitions.length, 8);
   const names = toolDefinitions.map((d) => d.name);
-  for (const expected of ['wsl_status', 'wsl_sh', 'win_exec', 'path_convert', 'file_bridge', 'wsl_doctor', 'wsl_config']) {
+  for (const expected of ['wsl_status', 'wsl_sh', 'win_exec', 'path_convert', 'file_bridge', 'wsl_doctor', 'wsl_config', 'wsl_job']) {
     check(`工具存在 ${expected}`, names.includes(expected));
   }
   check('每个工具都有 output.schema=string 与 render', toolDefinitions.every((d) => d.output && d.output.schema && d.output.schema.type === 'string' && typeof d.output.render === 'function'));
@@ -236,6 +239,67 @@ if (!QUICK) {
   check('toolPath 输出含两端写法', txt2.includes('/mnt/c/x') && txt2.includes('\\\\wsl$'), txt2.split('\n')[2]);
   const txt3 = await toolDoctor({});
   check('toolDoctor 输出逐项标记', txt3.includes('OK') && txt3.split('\n').length > 5, `${txt3.split('\n').length} 行`);
+
+  // ------------------------------------------------------------- I. 新增能力（发行版解析 / 退出码语义 / 413）
+  group('I. 发行版解析 · 退出码语义 · 请求体上限');
+
+  // 发行版：环境变量 > wsl -l -q > 兜底常量，任何失败都不抛
+  const savedDistroEnv = { a: process.env.DSH_WSL_DISTRO, b: process.env.WSL_DISTRO };
+  try {
+    delete process.env.DSH_WSL_DISTRO;
+    delete process.env.WSL_DISTRO;
+    eq('envDistro 无环境变量返回 null', envDistro(), null);
+    const dd = defaultDistroSync({ force: true });
+    check('defaultDistroSync 返回非空串', typeof dd === 'string' && dd.length > 0, dd);
+    const known = await listDistros({ force: true });
+    check('defaultDistroSync 命中已安装发行版或兜底', dd === FALLBACK_DISTRO || (known && known.distros || []).some((d) => d.name === dd), `${dd}`);
+    // 不传 distro 时，Linux 原生路径要落到当前默认发行版的 \\wsl$ 下
+    const winNoDistro = wslToWinPath('/root/a.txt');
+    check('wslToWinPath 缺省用默认发行版', winNoDistro === `\\\\wsl$\\${dd}\\root\\a.txt`, winNoDistro);
+    // 环境变量优先
+    process.env.DSH_WSL_DISTRO = 'Probe-Distro';
+    eq('envDistro 读 DSH_WSL_DISTRO', envDistro(), 'Probe-Distro');
+  } finally {
+    if (savedDistroEnv.a === undefined) delete process.env.DSH_WSL_DISTRO; else process.env.DSH_WSL_DISTRO = savedDistroEnv.a;
+    if (savedDistroEnv.b === undefined) delete process.env.WSL_DISTRO; else process.env.WSL_DISTRO = savedDistroEnv.b;
+  }
+
+  // 退出码语义
+  eq('exitReason -9 = 被终止', exitReason(-9), '被终止：kill 或超时');
+  eq('exitReason 96 = cwd 不可进入', exitReason(96), '工作目录不存在或无法进入');
+  eq('exitReason -2 = 构造失败', exitReason(-2), '命令构造失败：脚本编码/临时文件写入出错');
+  eq('exitReason 0 为空', exitReason(0), '');
+  eq('exitReason 未知码为空', exitReason(12345), '');
+
+  // 路由：超大请求体必须是 413（客户端问题），不是 500
+  let capturedHandler = null;
+  const fakeCtx = {
+    inject(kinds, cb) {
+      const kind = kinds[0];
+      const scope = {
+        effect(fn) { fn(); },
+        tools: { register() { /* noop */ } },
+        webServer: { register(o) { if (kind === 'webServer') capturedHandler = o.handler; } },
+      };
+      cb(scope);
+    },
+  };
+  apply(fakeCtx);
+  check('apply 捕获到路由 handler', typeof capturedHandler === 'function');
+  const bigResult = await (async () => {
+    let captured = null;
+    const res = { writeHead(s) { this.statusCode = s; }, end(b) { captured = { status: this.statusCode, body: String(b) }; } };
+    const req = new EventEmitter();
+    req.method = 'POST';
+    req.url = '/dsh-wsl/api/doctor';
+    req.headers = { 'x-dsh-wsl': '1' };
+    req.destroy = () => { /* noop */ };
+    const p = capturedHandler(req, res);
+    setImmediate(() => req.emit('data', 'x'.repeat(300000)));
+    await Promise.race([p, new Promise((r) => setTimeout(r, 3000))]);
+    return captured;
+  })();
+  check('超大请求体返回 413', Boolean(bigResult) && bigResult.status === 413, bigResult ? `status=${bigResult.status}` : '无响应');
 
   // 清理
   for (const leftover of ['/root/dsh-wsl-verify-copy.json', '/root/dsh-wsl-verify-exec.sh', '/root/eol-lf.sh', '/root/eol-crlf.sh', '/root/pkg-copy.json', '/root/should-not-exist.txt']) {

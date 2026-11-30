@@ -26,6 +26,7 @@ import {
   toolBridge,
   toolDoctor,
   toolConfig,
+  toolJob,
   toolDefinitions,
 } from '../lib/core.js';
 
@@ -37,6 +38,7 @@ const TOOLS = {
   file: toolBridge,
   doctor: toolDoctor,
   config: toolConfig,
+  job: toolJob,
 };
 
 function usage() {
@@ -53,6 +55,7 @@ function usage() {
     '  file <inspect|read|write|copy|hash|ls> <path>',
     '  doctor [--fix]                    断裂面诊断（--fix 修 interop）',
     '  config <wslconfig|wslconf|plugin> read|write|shutdown',
+    '  job <list|status|tail|kill> [jobId] [--maxbytes N]',
     '  tools                             列出插件暴露的工具名',
     '',
     '任意 command 都支持把完整 JSON 参数当第二个参数传：',
@@ -147,6 +150,11 @@ async function main() {
     }
     const textIndex = argv.indexOf('--text');
     if (textIndex > 0 && argv[textIndex + 1]) args.text = argv[textIndex + 1];
+  } else if (command === 'job') {
+    args = { action: argv[1] || 'list', jobId: argv[2] };
+    const mbIndex = argv.indexOf('--maxbytes');
+    if (mbIndex > 0 && argv[mbIndex + 1]) args.maxBytes = Number(argv[mbIndex + 1]);
+    if (argv.includes('--head')) args.tail = false;
   }
 
   const out = await fn(args);
