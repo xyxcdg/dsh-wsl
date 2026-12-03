@@ -27,8 +27,10 @@ import {
   toolDoctor,
   toolConfig,
   toolJob,
+  toolMirror,
   toolDefinitions,
 } from '../lib/core.js';
+import { closeSessions } from '../lib/session.js';
 
 const TOOLS = {
   status: toolStatus,
@@ -39,6 +41,8 @@ const TOOLS = {
   doctor: toolDoctor,
   config: toolConfig,
   job: toolJob,
+  mirror: toolMirror,
+  bench: toolMirror,
 };
 
 function usage() {
@@ -56,6 +60,10 @@ function usage() {
     '  doctor [--fix]                    断裂面诊断（--fix 修 interop）',
     '  config <wslconfig|wslconf|plugin> read|write|shutdown',
     '  job <list|status|tail|kill> [jobId] [--maxbytes N]',
+    '  mirror "<命令或路径>"              双向镜像：命令/路径两侧对照（dir↔ls、C:\\x↔/mnt/c/x）',
+    '  mirror map [key] [--wsl "<写法>"] [--win "<写法>"] [--rm <key>]   查看/增删镜像表',
+    '  mirror status|warm|close           常驻会话状态 / 预热 / 关闭',
+    '  bench ["<命令>"] [次数]            实测「冷启动 vs 常驻会话」毫秒差',
     '  tools                             列出插件暴露的工具名',
     '',
     '任意 command 都支持把完整 JSON 参数当第二个参数传：',
@@ -155,6 +163,34 @@ async function main() {
     const mbIndex = argv.indexOf('--maxbytes');
     if (mbIndex > 0 && argv[mbIndex + 1]) args.maxBytes = Number(argv[mbIndex + 1]);
     if (argv.includes('--head')) args.tail = false;
+  } else if (command === 'mirror') {
+    const sub = argv[1];
+    const isSub = ['translate', 'map', 'status', 'warm', 'close', 'bench'].includes(sub);
+    if (!sub) {
+      args = { action: 'translate' };
+    } else if (!isSub) {
+      // sh 到镜像：mirror "dir C:\x" / mirror "C:\x\y"
+      args = { action: 'translate', command: sub };
+    } else {
+      args = { action: sub };
+      if (sub === 'map') {
+        if (argv[2] && !argv[2].startsWith('--')) args.key = argv[2];
+        const wslIdx = argv.indexOf('--wsl');
+        if (wslIdx > 0 && argv[wslIdx + 1]) args.wsl = argv[wslIdx + 1];
+        const winIdx = argv.indexOf('--win');
+        if (winIdx > 0 && argv[winIdx + 1]) args.win = argv[winIdx + 1];
+        const rmIdx = argv.indexOf('--rm');
+        if (rmIdx > 0 && argv[rmIdx + 1]) args.remove = argv[rmIdx + 1];
+        if (args.key && !args.wsl && !args.win && !args.remove) { delete args.key; } // 无写法=list
+      } else if (sub === 'bench') {
+        if (argv[2] && !argv[2].startsWith('--')) args.cmd = argv[2];
+        if (argv[3]) args.iters = Number(argv[3]);
+      }
+    }
+  } else if (command === 'bench') {
+    args = { action: 'bench' };
+    if (argv[1]) args.cmd = argv[1];
+    if (argv[2]) args.iters = Number(argv[2]);
   }
 
   const out = await fn(args);
@@ -162,9 +198,19 @@ async function main() {
   return 0;
 }
 
-main().then((code) => {
-  process.exitCode = code;
-}).catch((error) => {
-  console.error(`CLI 崩溃: ${error && error.stack ? error.stack : error}`);
-  process.exitCode = 1;
-});
+main()
+  .then(async (code) => {
+    // CLI 是一次性进程：跑完必须关掉常驻 warm 会话，否则那只活着的 bash 子进程
+    // 会让 Node 事件循环永不退出（命令看得见输出但进程挂住，直到外部超时被杀）。
+    try { closeSessions(); } catch { /* ignore */ }
+    process.exitCode = code;
+    await new Promise((r) => setTimeout(r, 30)); // 给 stdout 一个 flush 机会
+    process.exit(code);
+  })
+  .catch(async (error) => {
+    console.error(`CLI 崩溃: ${error && error.stack ? error.stack : error}`);
+    try { closeSessions(); } catch { /* ignore */ }
+    process.exitCode = 1;
+    await new Promise((r) => setTimeout(r, 30));
+    process.exit(1);
+  });

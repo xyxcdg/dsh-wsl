@@ -22,8 +22,9 @@ import { decodeOutput, runProcess, IS_WINDOWS } from './lib/proc.js';
 import { runWsl, wslStatus, wslDoctor, listDistros, readWslconfig, writeWslconfig, WSL_EXE } from './lib/wsl.js';
 import { runWin, winStatus, POWERSHELL } from './lib/win.js';
 import { inspect, readText, writeText, copyFile, hashFile, listDir } from './lib/bridge.js';
-import { toolDefinitions, toolStatus, toolDoctor, toolBridge, toolPath, exitReason } from './lib/core.js';
+import { toolDefinitions, toolStatus, toolDoctor, toolBridge, toolPath, toolMirror, exitReason } from './lib/core.js';
 import { defaultDistroSync, envDistro, FALLBACK_DISTRO } from './lib/distro.js';
+import { warmUp, runInSession, sessionStatus, closeSessions } from './lib/session.js';
 import { apply } from './index.js';
 
 const QUICK = process.argv.includes('--quick');
@@ -218,9 +219,9 @@ if (!QUICK) {
 
   // ------------------------------------------------------------- H. 工具层
   group('H. 工具定义与输出壳');
-  eq('工具数量', toolDefinitions.length, 8);
+  eq('工具数量', toolDefinitions.length, 9);
   const names = toolDefinitions.map((d) => d.name);
-  for (const expected of ['wsl_status', 'wsl_sh', 'win_exec', 'path_convert', 'file_bridge', 'wsl_doctor', 'wsl_config', 'wsl_job']) {
+  for (const expected of ['wsl_status', 'wsl_sh', 'win_exec', 'path_convert', 'file_bridge', 'wsl_doctor', 'wsl_config', 'wsl_job', 'wsl_mirror']) {
     check(`工具存在 ${expected}`, names.includes(expected));
   }
   check('每个工具都有 output.schema=string 与 render', toolDefinitions.every((d) => d.output && d.output.schema && d.output.schema.type === 'string' && typeof d.output.render === 'function'));
@@ -305,6 +306,37 @@ if (!QUICK) {
   for (const leftover of ['/root/dsh-wsl-verify-copy.json', '/root/dsh-wsl-verify-exec.sh', '/root/eol-lf.sh', '/root/eol-crlf.sh', '/root/pkg-copy.json', '/root/should-not-exist.txt']) {
     try { await runWsl({ command: `rm -f ${leftover}` }); } catch { /* ignore */ }
   }
+}
+
+// ---------------------------------------------------------------- G. 映射 / 加速
+group('G. 映射与常驻会话加速');
+// G1 命令镜像（纯函数，不启动 wsl）
+const mDir = await toolMirror({ action: 'translate', command: 'dir C:\\Users' });
+check('dir → ls -la 镜像', mDir.includes('ls -la') && mDir.includes('/mnt/c/Users'), mDir.split('\n')[2]);
+const mPath = await toolMirror({ action: 'translate', path: 'C:\\Users\\33848' });
+check('路径镜像 C:\\ → /mnt/c', mPath.includes('/mnt/c/Users/33848'), mPath.split('\n').find((l) => l.includes('wsl:')) || mPath);
+const mRaw = await toolMirror({ action: 'translate', command: 'frobnicate --weird-flag' });
+check('无等价规则原样放行', mRaw.includes('frobnicate --weird-flag') && mRaw.includes('无等价规则'), mRaw.split('\n')[2]);
+
+// G2 常驻会话（真起一只 bash，跑命令、验退出码、验复用、验关闭）
+if (IS_WINDOWS) {
+  const d = defaultDistroSync();
+  const winfo = await warmUp({ distro: d });
+  check('warmUp 起常驻会话', winfo.state === 'ready' && winfo.pid > 0, `pid=${winfo.pid} distro=${winfo.distro}`);
+  const st1 = sessionStatus();
+  check('sessionStatus 看到会话', st1.count >= 1, `count=${st1.count}`);
+  const w1 = await runInSession({ distro: d, command: 'echo WARM_MARKER_$((2+3))' });
+  check('warm 会话执行命令', w1.code === 0 && w1.out.includes('WARM_MARKER_5'), `code=${w1.code} out=${w1.out.trim()}`);
+  const w2 = await runInSession({ distro: d, command: 'exit 7' });
+  eq('warm 退出码真透传', w2.code, 7);
+  const st2 = sessionStatus();
+  const sess = st2.sessions[0] || {};
+  check('会话被复用而非每次新建', sess.pid === winfo.pid && sess.requests >= 2, `pid=${sess.pid} req=${sess.requests}`);
+  closeSessions();
+  const st3 = sessionStatus();
+  eq('closeSessions 关闭全部', st3.count, 0);
+} else {
+  check('非 Windows 跳过常驻会话测试', true, 'skip');
 }
 
 // ---------------------------------------------------------------- 汇总

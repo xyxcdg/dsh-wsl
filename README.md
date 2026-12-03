@@ -9,7 +9,7 @@
 
 ---
 
-## 一、八个工具
+## 一、九个工具
 
 | 工具 | 干什么 | 什么时候用 |
 |---|---|---|
@@ -21,6 +21,7 @@
 | `file_bridge` | `inspect`（大小/行尾/BOM/二进制/+x）、`read`、`write`（`eol=lf\|crlf`、`bom`、`executable`）、`copy`（两端 sha256）、`hash`、`ls` | 跨端搬文件、修 CRLF 脚本、写 .sh 并 chmod +x |
 | `wsl_doctor` | 13 项断裂面诊断 + `fix:true` 自愈（注册 WSLInterop，修完重新探测回读） | 命令找不到 / 乱码 / 没权限 / 连不上 / 慢 |
 | `wsl_config` | 读写 `.wslconfig`（只改指定键、其它保留、自动备份）、读写 `/etc/wsl.conf`、`wsl --shutdown` | 调内存/swap/网络/挂载、修 interop 持久化 |
+| `wsl_mirror` | **映射（一面双向镜子）**：`action=translate`（默认）把一条命令/路径两侧对照（`dir`↔`ls -la`、`type`↔`cat`、`C:\x`↔`/mnt/c/x`…，纯函数零开销）；`map` 增删命令镜像表；`status`/`warm`/`close` 管理常驻暖会话；`bench` 实测冷启动 vs 常驻毫秒差 | 让同一件事在 Windows/WSL 看到同样结果，并给 WSL 命令提速 |
 
 ---
 
@@ -53,6 +54,26 @@
     回 **413**（而非 500），并主动断开，避免一个坏请求把面板拖住。
 13. **日志写 9p 不能同步阻塞** —— `log()` 改成 `fs.appendFile` fire-and-forget（`O_APPEND`
     单次写原子），密集调用不再卡事件循环。
+
+### 映射加速（`wsl_mirror`）
+
+「映射」= 一面双向镜子：Windows 与 WSL 同时照见同一件事。两层：
+
+- **命令/路径镜像**（纯函数、零开销、瞬时）：`wsl_mirror action=translate` 只翻首词已知等价项
+  （`dir`→`ls -la`、`type`→`cat`、`copy`→`cp`…），路径 `C:\x`↔`/mnt/c/x`。不确定的一律原样放行
+  并标 `mapped:false`，绝不猜。
+- **常驻暖会话**（真正的提速层）：`wsl_sh` / `wsl_mirror status` 默认走一只长期活着的 `bash`
+  （`lib/session.js` 的 WarmSession），只冷启动一次，之后每条命令压到 ~7-15ms。**bench 实测
+  冷启动 328ms → 常驻 7ms，约 46.9×，每条省约 321ms**。失败静默回落冷启动并在输出标
+  `映射·冷启动回落` + `warmFallback` 原因，绝不把失败当成功。
+
+常驻会话的三条硬约束：退出码真透传；stdout / stderr **分离**（stderr 走独立 base64 标记行回传，
+不并进 stdout）；异步不冻 GUI，超时杀整只并回落。带 `stdin` 的调用不走暖会话（协议占用 stdin），
+自动回落冷启动。
+
+两个实测坑：① CLI 一次性进程起常驻 `bash` 后，子进程句柄让 Node 事件循环不退出 —— 跑完必须
+`closeSessions()` + `process.exit()`；② `warmUp`/`bench` 传空 `distro` 会变成 `wsl.exe -d undefined`
+秒退（`code=4294967295`），必须用 `defaultDistroSync()` 兜底。
 
 ---
 
@@ -88,9 +109,12 @@ node bin/cli.mjs path "C:\Users\33848" /root /mnt/c/Windows
 node bin/cli.mjs file inspect "C:\Users\33848\.wslconfig"
 node bin/cli.mjs doctor --fix
 node bin/cli.mjs config wslconfig read
+node bin/cli.mjs mirror "dir C:\Users"        :: 命令镜像
+node bin/cli.mjs mirror "C:\Users\33848"      :: 路径镜像
+node bin/cli.mjs bench "echo hi" 3            :: 冷启动 vs 常驻提速实测
 ```
 
-全量自测（104 项，真跑 WSL 与 Windows 命令）：
+全量自测（114 项，真跑 WSL 与 Windows 命令）：
 
 ```bat
 node verify.mjs          :: 全量，约 20-30 秒
@@ -98,8 +122,8 @@ node verify.mjs --quick  :: 只测纯函数与不落盘项
 ```
 
 覆盖：路径转换 20 项、输出解码 4 项、Windows 侧 10 项、WSL 侧 15 项、文件桥 15 项、
-配置读写 6 项（含"写完必须原样还原"）、诊断 8 项、工具定义与输出壳 14 项、
-发行版解析 / 退出码语义 / 请求体上限 12 项。
+配置读写 6 项（含"写完必须原样还原"）、诊断 8 项、工具定义与输出壳 15 项、
+发行版解析 / 退出码语义 / 请求体上限 12 项、映射与常驻会话加速 9 项。
 判据都是「结果」不是「没报错」：退出码真透传、中文逐字符往返、CRLF 逐字节看、超时真杀进程。
 
 ---
@@ -149,7 +173,8 @@ node verify.mjs --quick  :: 只测纯函数与不落盘项
 - 需要 `wsl.exe`（没装 WSL 的机器上 `wsl_status` 会明确报「没装」并给安装命令）。
 - `~` 路径依赖发行版用户，Windows 侧无法解析 —— `path_convert` 会如实标 `wsl-tilde` 不猜。
 - `win_exec` 以 DSH 宿主的权限运行（通常非提权）；要管理员用专门的 admin 工具链。
-- `wsl -d X -e bash` 启动有固定开销（本机约 170-200ms/次），密集小命令建议合并成一次 `script`。
+- `wsl -d X -e bash` 冷启动有固定开销（本机约 170-330ms/次）；密集小命令**默认已走常驻暖会话**
+  压到 ~7-15ms，失败才回落冷启动。超大脚本（>20KB）与带 `stdin` 的调用仍走冷启动。
 - `/mnt/c` 上 `chmod +x` 不可靠（除非 `[automount] options=metadata`），脚本请放 WSL 原生盘。
 - 有意不提供 `wsl --import/--export/--mount/--compact` 这类生命周期操作：它们会静默改动
   发行版磁盘（删除/覆盖 vhdx），不适合放进一个「随口就能调」的工具面；需要时用 `wsl_sh` 显式跑。
