@@ -174,6 +174,16 @@ dsh-wsl-plugin/
 
 ---
 
+### 4.6 v1.1 修复（已落地，实测 119/119）
+
+1. **loginShell 真传到常驻会话**：原来 warm 会话永远 source profile，loginShell:false 只影响冷启动路径。
+   现在 bootstrap 读 DSH_WSL_LOGIN 开关；会话 key 含 login/plain 两态，互不复用。
+2. **warmIdleMs 生效**：配置项原来定义了但从未被任何代码读取（会话永远固定 10 分钟）。
+   现在 	oolSh → unWsl → unInSession({idleMs}) → WarmSession.idleMs 整条链贯通，warmUp 也接受 idleMs。
+3. **插件配置回写不固化环境变量**：	oolConfig target=plugin action=write 原来以 eadConfig()
+   （已合并 DSH_WSL_DISTRO / DSH_WSL_TIMEOUT_MS）为底回写，会把临时覆盖落盘成永久值。
+   现在新增 eadDiskConfig() / writeDiskConfig()：只读磁盘原始 JSON、写前备份、临时文件+rename 原子替换、清缓存。
+
 ## 七、测试与验收框架
 
 `verify.mjs` 分组（`--quick` 跳过需真跑/落盘项）：

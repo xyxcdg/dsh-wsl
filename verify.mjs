@@ -22,7 +22,7 @@ import { decodeOutput, runProcess, IS_WINDOWS } from './lib/proc.js';
 import { runWsl, wslStatus, wslDoctor, listDistros, readWslconfig, writeWslconfig, WSL_EXE } from './lib/wsl.js';
 import { runWin, winStatus, POWERSHELL } from './lib/win.js';
 import { inspect, readText, writeText, copyFile, hashFile, listDir } from './lib/bridge.js';
-import { toolDefinitions, toolStatus, toolDoctor, toolBridge, toolPath, toolMirror, exitReason } from './lib/core.js';
+import { toolDefinitions, toolStatus, toolDoctor, toolBridge, toolPath, toolMirror, exitReason, readDiskConfig, writeDiskConfig } from './lib/core.js';
 import { defaultDistroSync, envDistro, FALLBACK_DISTRO } from './lib/distro.js';
 import { warmUp, runInSession, sessionStatus, closeSessions } from './lib/session.js';
 import { apply } from './index.js';
@@ -330,13 +330,48 @@ if (IS_WINDOWS) {
   const w2 = await runInSession({ distro: d, command: 'exit 7' });
   eq('warm 退出码真透传', w2.code, 7);
   const st2 = sessionStatus();
-  const sess = st2.sessions[0] || {};
+  const sess = st2.sessions.find((s) => s.key === winfo.key) || {};
   check('会话被复用而非每次新建', sess.pid === winfo.pid && sess.requests >= 2, `pid=${sess.pid} req=${sess.requests}`);
   closeSessions();
   const st3 = sessionStatus();
   eq('closeSessions 关闭全部', st3.count, 0);
+
+  // G3 loginShell 真传到常驻会话：false 时不 source profile（用 bootstrap 传入的开关回读）
+  const wPlain = await runInSession({ distro: d, loginShell: false, command: 'echo LOGIN=$DSH_WSL_LOGIN' });
+  check('loginShell:false 会话标为 plain 且不加载 profile', wPlain.code === 0 && wPlain.out.includes('LOGIN=0'), `out=${wPlain.out.trim()}`);
+  const wLogin = await runInSession({ distro: d, loginShell: true, command: 'echo LOGIN=$DSH_WSL_LOGIN' });
+  check('loginShell:true 会话标为 login 且加载 profile', wLogin.code === 0 && wLogin.out.includes('LOGIN=1'), `out=${wLogin.out.trim()}`);
+  const stBoth = sessionStatus();
+  const plain = stBoth.sessions.find((s) => s.loginShell === false) || {};
+  const login = stBoth.sessions.find((s) => s.loginShell !== false) || {};
+  check('两种 loginShell 各自成会话、不串用', stBoth.count >= 2 && plain.key !== login.key && plain.loginShell === false && login.loginShell === true, `count=${stBoth.count} keys=${stBoth.sessions.map((s) => s.key).join(',')}`);
+  closeSessions();
+
+  // G4 warmIdleMs 配置真的进会话（原来定义了但没有任何代码读它）
+  const wIdle = await warmUp({ distro: d, idleMs: 123456 });
+  check('warmUp 应用 idleMs', wIdle.idleMs === 123456, `idleMs=${wIdle.idleMs}`);
+  closeSessions();
 } else {
   check('非 Windows 跳过常驻会话测试', true, 'skip');
+}
+
+// G5 插件配置回写不得固化环境变量覆盖（DSH_WSL_DISTRO 只该留在内存）
+{
+  const cfgPath = path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), 'state', 'config.json');
+  const hadConfig = fs.existsSync(cfgPath);
+  const beforeRaw = hadConfig ? fs.readFileSync(cfgPath, 'utf8') : null;
+  const savedDistro = process.env.DSH_WSL_DISTRO;
+  try {
+    process.env.DSH_WSL_DISTRO = 'EnvOnly-Distro';
+    writeDiskConfig({ warm: true });
+    const disk = readDiskConfig();
+    check('回写配置不含环境变量来源的 distro', disk.distro === undefined && disk.warm === true, JSON.stringify(disk));
+  } finally {
+    if (savedDistro === undefined) delete process.env.DSH_WSL_DISTRO; else process.env.DSH_WSL_DISTRO = savedDistro;
+    if (hadConfig) fs.writeFileSync(cfgPath, beforeRaw, 'utf8');
+    else { try { fs.unlinkSync(cfgPath); } catch { /* ignore */ } }
+    try { fs.readdirSync(path.dirname(cfgPath)).filter((f) => f.startsWith('config.json.bak-')).forEach((f) => fs.unlinkSync(path.join(path.dirname(cfgPath), f))); } catch { /* ignore */ }
+  }
 }
 
 // ---------------------------------------------------------------- 汇总

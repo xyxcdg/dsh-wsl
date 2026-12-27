@@ -30,6 +30,12 @@
 
 > **需求是否满足，一条命令验证**：`node bin/cli.mjs status` 打出 WSL 快照、`node bin/cli.mjs sh "uname -a && whoami"` 有输出 = 需求齐了、插件可用。任一项失败，先跑 `node bin/cli.mjs doctor` 看断在哪一环。
 
+### v1.1 修复（已实测）
+
+- **loginShell 真传到常驻会话**：warm 会话原来永远 source profile，loginShell:false 只影响冷启动；现在 bootstrap 读 DSH_WSL_LOGIN，会话 key 含 login/plain 两态互不复用。
+- **warmIdleMs 生效**：配置项原来定义了没人读（会话固定 10 分钟空闲关）；现在 	oolSh → runWsl → runInSession(idleMs) → WarmSession 整条链贯通。
+- **配置回写不固化环境变量**：	oolConfig plugin write 改为以磁盘原始 JSON 为底（eadDiskConfig/writeDiskConfig），写前备份、原子替换，DSH_WSL_DISTRO 之类临时覆盖不再被写进 state/config.json。
+
 ---
 
 ## 一、九个工具
