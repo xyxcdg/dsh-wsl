@@ -15,3 +15,6 @@ node_modules/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# 临时验证脚本（不入库）
+_work/

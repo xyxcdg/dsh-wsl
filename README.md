@@ -7,6 +7,29 @@
 两个方向都补齐，并且把「两边看起来一样、实际不一样」的地方（编码、行尾、退出码、路径、9p）
 全部显式处理掉。
 
+> **设计框架 / 模块职责 / 扩展规范 / 演进路线**：见 [docs/FRAMEWORK.md](docs/FRAMEWORK.md)。
+
+---
+
+## 需求（Requirements）
+
+### 宿主侧（Windows）
+- **Windows 10 1809+ / Windows 11**，`wsl.exe` 可用。没装 WSL 的机器，`wsl_status` 会明确报「没装」并给出安装命令。
+- **WSL2**（非 WSL1）—— 插件按 WSL2 的 `/mnt/…` 9p 挂载与 `wsl -d X -e bash -lc` 语义设计。
+- **一个已安装的 Linux 发行版**，实测 Ubuntu 24.04。发行版名**不写死**：`distro` 参数/配置 → `DSH_WSL_DISTRO` / `WSL_DISTRO` → `wsl -l -q` 自动探测（60 秒缓存）→ 兜底常量（见 `lib/distro.js`），换台机器不用改代码。
+- **DSH（DeepSeek Harness）**：本插件是 DSH 的一个 bundle，装在 `desktop` 或 `headless`（QQ 机器人那套）profile 里，装法见「三、装 / 卸」。
+- **Node.js**：只用于**安装与离线自测**（`node install.mjs` / `node bin/cli.mjs` / `node verify.mjs`）；插件本体跑在 DSH 宿主进程内，不需要另外常驻一个 Node。
+
+### WSL 侧（Linux）
+- **只要能跑 `bash` 就行 —— 不需要在 WSL 里装 Node 或 DSH。** 插件做的事是「把命令送进 WSL 执行并取回结果」（`wsl -d X -e bash -lc '<cmd>'`），不代表要在 Linux 里再跑一套 agent。
+- 干活用到什么就装什么（`git` / `python3` / 编译器 / 抓包工具……）—— 那些是**干活的依赖**，不是**插件的依赖**。
+
+### 可选（性能与稳定性建议，非硬性）
+- **给 WSL 分足内存**：`.wslconfig` 里宿主 16GB 时建议 `memory=6GB` + `swap=2GB`（2GB 时编译/装包必 OOM）。用 `wsl_config` 改，见「九、本机推荐配置」。
+- **`/etc/wsl.conf` 设 `[interop] enabled=true`**：避免 interop 莫名失效（`binfmt_misc/WSLInterop` 消失、`cmd.exe` 报 `Exec format error`），见「八、已知边界」「九」。
+
+> **需求是否满足，一条命令验证**：`node bin/cli.mjs status` 打出 WSL 快照、`node bin/cli.mjs sh "uname -a && whoami"` 有输出 = 需求齐了、插件可用。任一项失败，先跑 `node bin/cli.mjs doctor` 看断在哪一环。
+
 ---
 
 ## 一、九个工具
