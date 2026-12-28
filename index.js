@@ -1,8 +1,8 @@
 /**
  * Host half of @local/dsh-wsl —— Windows ↔ WSL 双向桥。
  *
- * 注册 8 个工具（wsl_status / wsl_sh / win_exec / path_convert / file_bridge /
- * wsl_doctor / wsl_config / wsl_job），并把同样能力挂到 /dsh-wsl/api/* 供面板同源读取。
+ * 注册 9 个工具（wsl_status / wsl_sh / win_exec / path_convert / file_bridge /
+ * wsl_doctor / wsl_config / wsl_job / wsl_mirror），并把同样能力挂到 /dsh-wsl/api/* 供面板同源读取。
  * 全部逻辑在 ./lib/*.js（纯 ESM、零依赖），所以 `node bin/cli.mjs` 与
  * `node verify.mjs` 能在不启动 DSH 的情况下测同一套代码 —— 调试不必反复重启宿主。
  */

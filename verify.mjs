@@ -238,6 +238,8 @@ if (!QUICK) {
   check('toolStatus 输出可读文本', typeof txt === 'string' && txt.includes('WSL'), txt.split('\n')[0]);
   const txt2 = await toolPath({ paths: ['C:\\x', '/root'] });
   check('toolPath 输出含两端写法', txt2.includes('/mnt/c/x') && txt2.includes('\\\\wsl$'), txt2.split('\n')[2]);
+  const txt2b = await toolPath({ paths: ['C:\\Program Files\\a', '/root/a b'] });
+  check('toolPath 一键形式给含空格路径加引号', /一键取 WSL 形式：.*'.*Program Files.*'/.test(txt2b) && txt2b.includes("'/root/a b'"), '含空格路径已加引号');
   const txt3 = await toolDoctor({});
   check('toolDoctor 输出逐项标记', txt3.includes('OK') && txt3.split('\n').length > 5, `${txt3.split('\n').length} 行`);
 

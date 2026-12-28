@@ -258,5 +258,5 @@ dsh-wsl-plugin/
 
 - 仓库：`https://github.com/xyxcdg/dsh-wsl`（`main` 分支）。
 - 每次改动：更新本文件相关章节 → 跑 `verify.mjs --quick` → commit 说明「改了什么/为什么/
-  验收数字」→ push 后用远端 SHA 校验（`tools/git-proxy/push-github.ps1`）。
+  验收数字」→ push 后用 `git ls-remote origin HEAD` 与 `git rev-parse HEAD` 比对（须相等）。
 - 回滚：`git revert <commit>`；运行时产物（state/logs）不入库，天然可弃。
