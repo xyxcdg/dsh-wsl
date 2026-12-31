@@ -1,0 +1,131 @@
+{
+  "schema": "lpcf/1",
+  "id": "@local/dsh-wsl",
+  "name": "Windows ↔ WSL 双向桥",
+  "version": "1.0.0",
+  "layer": "host",
+  "summary": "在 WSL 执行/回 Windows 执行、路径双向转换与命令镜像、跨端文件搬运（CRLF/BOM/+x）、环境体检与断裂面自愈、.wslconfig/wsl.conf 读写、后台作业与暖会话加速；同源路由 /dsh-wsl/api/*。",
+  "entry": {
+    "host": "./index.js"
+  },
+  "provides": {
+    "tools": [
+      "wsl_status",
+      "wsl_sh",
+      "wsl_job",
+      "win_exec",
+      "path_convert",
+      "file_bridge",
+      "wsl_doctor",
+      "wsl_config",
+      "wsl_mirror"
+    ],
+    "routes": [
+      "/dsh-wsl/api/status",
+      "/dsh-wsl/api/doctor",
+      "/dsh-wsl/api/config",
+      "/dsh-wsl/api/shutdown"
+    ],
+    "panels": [],
+    "actions": [
+      "wsl_mirror.translate",
+      "wsl_mirror.map",
+      "wsl_mirror.bench",
+      "wsl_mirror.status",
+      "wsl_mirror.warm",
+      "wsl_mirror.close",
+      "wsl_job.list",
+      "wsl_job.status",
+      "wsl_job.tail",
+      "wsl_job.kill",
+      "file_bridge.inspect",
+      "file_bridge.read",
+      "file_bridge.write",
+      "file_bridge.copy",
+      "file_bridge.hash",
+      "file_bridge.ls",
+      "wsl_config.read",
+      "wsl_config.write",
+      "wsl_config.shutdown",
+      "wsl_doctor.fix"
+    ]
+  },
+  "capabilities": [
+    {
+      "id": "wsl-exec",
+      "title": "WSL 内执行 command/script（base64 零转义、退出码真透传、超时杀进程树、后台作业）",
+      "status": "stable",
+      "tools": [
+        "wsl_sh",
+        "wsl_job"
+      ]
+    },
+    {
+      "id": "win-exec",
+      "title": "回 Windows 执行 PowerShell（-EncodedCommand）/ cmd / 直接 spawn",
+      "status": "stable",
+      "tools": [
+        "win_exec"
+      ]
+    },
+    {
+      "id": "path-mirror",
+      "title": "Windows↔WSL 双向路径转换（含 UNC/相对路径/存在性）+ 命令镜像 translate/map",
+      "status": "stable",
+      "tools": [
+        "path_convert",
+        "wsl_mirror"
+      ]
+    },
+    {
+      "id": "file-bridge",
+      "title": "跨端文件 inspect/read/write/copy/hash/ls，自动处理 CRLF/BOM/+x 并双端 sha256 校验",
+      "status": "stable",
+      "tools": [
+        "file_bridge"
+      ]
+    },
+    {
+      "id": "doctor",
+      "title": "环境快照 wsl_status + 13 项断裂面诊断 wsl_doctor，fix 时注册 WSLInterop 并回读验证",
+      "status": "stable",
+      "tools": [
+        "wsl_status",
+        "wsl_doctor"
+      ]
+    },
+    {
+      "id": "config",
+      "title": "读写 .wslconfig / /etc/wsl.conf（只改指定键、自动备份、原子写）与 wsl --shutdown",
+      "status": "stable",
+      "tools": [
+        "wsl_config"
+      ]
+    },
+    {
+      "id": "warm-session",
+      "title": "常驻暖会话加速与 bench 基准（冷启动 vs 常驻毫秒差）",
+      "status": "stable",
+      "tools": [
+        "wsl_mirror",
+        "wsl_sh"
+      ]
+    }
+  ],
+  "selftest": [
+    "node verify.mjs --quick"
+  ],
+  "depends": {
+    "runtime": [
+      "node"
+    ],
+    "external": [
+      "Windows 10 1809+/11",
+      "wsl.exe + WSL2 发行版（Ubuntu 24.04 实测）"
+    ]
+  },
+  "degrade": "resilientMount：ctx.inject/webServer.register 失败只记日志并跳过（少工具或少路由，绝不外抛）；未装 WSL 时 wsl_status 明确报「未装」并给安装命令；发行版按 参数→环境变量→wsl -l -q 探测（60s 缓存）→兜底常量 逐级回落；暖会话失败静默回落冷启动并在输出标 warmFallback 原因，不把失败当成功；wsl_sh 超时杀整只进程树；写配置前自动备份。",
+  "docs": [
+    "README.md"
+  ]
+}
