@@ -13,6 +13,7 @@
  *   node bin/cli.mjs path 'C:\Users\33848' /home
  *   node bin/cli.mjs doctor --fix
  *   node bin/cli.mjs file inspect C:\Users\33848\.wslconfig
+ *   node bin/cli.mjs lint wslconfig --file .\sample.wslconfig
  *
  * 约定：第二个参数以 { 开头 → 当 JSON 参数；否则按工具的自然短写处理。
  */
@@ -26,6 +27,7 @@ import {
   toolBridge,
   toolDoctor,
   toolConfig,
+  toolConfigAudit,
   toolJob,
   toolMirror,
   toolDefinitions,
@@ -40,6 +42,7 @@ const TOOLS = {
   file: toolBridge,
   doctor: toolDoctor,
   config: toolConfig,
+  lint: toolConfigAudit,
   job: toolJob,
   mirror: toolMirror,
   bench: toolMirror,
@@ -59,6 +62,8 @@ function usage() {
     '  file <inspect|read|write|copy|hash|ls> <path>',
     '  doctor [--fix]                    断裂面诊断（--fix 修 interop）',
     '  config <wslconfig|wslconf|plugin> read|write|shutdown',
+    '  lint [wslconfig|wslconf] [--file <path>] [--text "<内容>"] [--host-memory GB] [--host-cpus N]',
+    '                                    离线只读审计配置（不启动 WSL、不写文件）',
     '  job <list|status|tail|kill> [jobId] [--maxbytes N]',
     '  mirror "<命令或路径>"              双向镜像：命令/路径两侧对照（dir↔ls、C:\\x↔/mnt/c/x）',
     '  mirror map [key] [--wsl "<写法>"] [--win "<写法>"] [--rm <key>]   查看/增删镜像表',
@@ -158,6 +163,21 @@ async function main() {
     }
     const textIndex = argv.indexOf('--text');
     if (textIndex > 0 && argv[textIndex + 1]) args.text = argv[textIndex + 1];
+  } else if (command === 'lint') {
+    const second = argv[1];
+    const target = second === 'wslconf' || second === 'wslconfig' ? second : 'wslconfig';
+    args = { target };
+    const textIndex = argv.indexOf('--text');
+    const fileIndex = argv.indexOf('--file');
+    if (textIndex > 0 && argv[textIndex + 1] !== undefined) {
+      args.text = argv[textIndex + 1];
+    } else if (fileIndex > 0 && argv[fileIndex + 1]) {
+      args.text = fs.readFileSync(path.resolve(argv[fileIndex + 1]), 'utf8');
+    }
+    const memIndex = argv.indexOf('--host-memory');
+    if (memIndex > 0 && argv[memIndex + 1]) args.hostMemoryGB = Number(argv[memIndex + 1]);
+    const cpuIndex = argv.indexOf('--host-cpus');
+    if (cpuIndex > 0 && argv[cpuIndex + 1]) args.hostProcessors = Number(argv[cpuIndex + 1]);
   } else if (command === 'job') {
     args = { action: argv[1] || 'list', jobId: argv[2] };
     const mbIndex = argv.indexOf('--maxbytes');

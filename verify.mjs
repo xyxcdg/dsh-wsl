@@ -22,7 +22,7 @@ import { decodeOutput, runProcess, IS_WINDOWS } from './lib/proc.js';
 import { runWsl, wslStatus, wslDoctor, listDistros, readWslconfig, writeWslconfig, WSL_EXE } from './lib/wsl.js';
 import { runWin, winStatus, POWERSHELL } from './lib/win.js';
 import { inspect, readText, writeText, copyFile, hashFile, listDir } from './lib/bridge.js';
-import { toolDefinitions, toolStatus, toolDoctor, toolBridge, toolPath, toolMirror, exitReason, readDiskConfig, writeDiskConfig } from './lib/core.js';
+import { toolDefinitions, toolStatus, toolDoctor, toolBridge, toolPath, toolMirror, exitReason, readDiskConfig, writeDiskConfig, toolConfigAudit, auditConfigText } from './lib/core.js';
 import { defaultDistroSync, envDistro, FALLBACK_DISTRO } from './lib/distro.js';
 import { warmUp, runInSession, sessionStatus, closeSessions } from './lib/session.js';
 import { apply } from './index.js';
@@ -219,9 +219,9 @@ if (!QUICK) {
 
   // ------------------------------------------------------------- H. 工具层
   group('H. 工具定义与输出壳');
-  eq('工具数量', toolDefinitions.length, 9);
+  eq('工具数量', toolDefinitions.length, 10);
   const names = toolDefinitions.map((d) => d.name);
-  for (const expected of ['wsl_status', 'wsl_sh', 'win_exec', 'path_convert', 'file_bridge', 'wsl_doctor', 'wsl_config', 'wsl_job', 'wsl_mirror']) {
+  for (const expected of ['wsl_status', 'wsl_sh', 'win_exec', 'path_convert', 'file_bridge', 'wsl_doctor', 'wsl_config', 'wsl_config_audit', 'wsl_job', 'wsl_mirror']) {
     check(`工具存在 ${expected}`, names.includes(expected));
   }
   check('每个工具都有 output.schema=string 与 render', toolDefinitions.every((d) => d.output && d.output.schema && d.output.schema.type === 'string' && typeof d.output.render === 'function'));
@@ -375,6 +375,37 @@ if (IS_WINDOWS) {
     try { fs.readdirSync(path.dirname(cfgPath)).filter((f) => f.startsWith('config.json.bak-')).forEach((f) => fs.unlinkSync(path.join(path.dirname(cfgPath), f))); } catch { /* ignore */ }
   }
 }
+
+// ---------------------------------------------------------------- J. 配置离线审计 / 清单一致性
+group('J. 配置离线审计与清单一致性');
+const auditClean = auditConfigText('[wsl2]\nmemory=6GB\nprocessors=4\nswap=2GB\n[experimental]\nautoMemoryReclaim=gradual\n', { hostMemoryGB: 16, hostProcessors: 8 });
+eq('干净 .wslconfig 判 pass', auditClean.verdict, 'pass');
+check('干净 .wslconfig 问题数为 0', auditClean.issues.length === 0, JSON.stringify(auditClean.counts));
+const auditBad = auditConfigText('[wsl2]\nmemory=32GB\nswap=0\nprocessors=99\nfirewall=yes\n', { hostMemoryGB: 16, hostProcessors: 8 });
+const auditBadCodes = auditBad.issues.map((i) => i.code);
+check('内存超宿主 / swap=0 / CPU超核 / 非法布尔均命中', ['memory-over-host', 'swap-zero', 'processors-over-host', 'invalid-boolean'].every((c) => auditBadCodes.includes(c)), auditBadCodes.join(','));
+const auditBomDup = auditConfigText('\uFEFF[wsl2]\nmemory=6GB\nmemory=8GB\n', { hostMemoryGB: 16, hostProcessors: 8 });
+const dupIssue = auditBomDup.issues.find((i) => i.code === 'duplicate-key');
+check('BOM 报 error 且重复键带行号 L3', auditBomDup.verdict === 'fail' && auditBomDup.issues.some((i) => i.code === 'bom' && i.severity === 'error') && dupIssue && dupIssue.line === 3, auditBomDup.issues.map((i) => i.code).join(','));
+const auditConf = auditConfigText('[automount]\nenabled=true\noptions="metadata,umask=22,fmask=11"\n[interop]\nenabled=true\nappendWindowsPath=true\n', { target: 'wslconf' });
+eq('干净 wsl.conf 判 pass', auditConf.verdict, 'pass');
+const auditConfBad = auditConfigText('[interop]\r\nenabled=false\r\n', { target: 'wslconf' });
+check('wsl.conf CRLF + interop 关闭均警告', auditConfBad.issues.some((i) => i.code === 'wslconf-crlf') && auditConfBad.issues.some((i) => i.code === 'interop-disabled'), auditConfBad.issues.map((i) => i.code).join(','));
+const auditToolText = await toolConfigAudit({ text: '[wsl2]\nmemory=6GB\nswap=2GB\n', hostMemoryGB: 16, hostProcessors: 8 });
+check('toolConfigAudit 文本输出含结论/统计/只读声明', auditToolText.includes('结论：pass') && auditToolText.includes('统计：') && auditToolText.includes('未启动 WSL'));
+const auditRoot = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+const manifestPkg = JSON.parse(fs.readFileSync(path.join(auditRoot, 'package.json'), 'utf8'));
+const manifestCap = JSON.parse(fs.readFileSync(path.join(auditRoot, 'plugin.capabilities.json'), 'utf8'));
+const indexSrc = fs.readFileSync(path.join(auditRoot, 'index.js'), 'utf8');
+const routedNames = [...new Set([...indexSrc.matchAll(/route === ['"]\/api\/([a-z]+)['"]/g)].map((m) => '/dsh-wsl/api/' + m[1]))].sort();
+check('package.json / plugin.capabilities.json 版本均为 1.1.0', manifestPkg.version === '1.1.0' && manifestCap.version === '1.1.0', manifestPkg.version + '/' + manifestCap.version);
+check('清单 tools=10 与 toolDefinitions 真实一致', manifestCap.provides.tools.length === 10 && toolDefinitions.length === 10 && manifestCap.provides.tools.slice().sort().join(',') === toolDefinitions.map((d) => d.name).sort().join(','), manifestCap.provides.tools.length + '/' + toolDefinitions.length);
+check('清单 routes=4 与 index.js 实际路由分支一致', manifestCap.provides.routes.length === 4 && routedNames.length === 4 && manifestCap.provides.routes.slice().sort().join(',') === routedNames.join(','), routedNames.join(','));
+eq('清单 capabilities 数量=8', manifestCap.capabilities.length, 8);
+eq('清单 actions 数量=20', manifestCap.provides.actions.length, 20);
+const declaredTools = new Set(manifestCap.provides.tools);
+check('所有 capability.tools 均已在 provides.tools 声明', manifestCap.capabilities.every((c) => (c.tools || []).every((t) => declaredTools.has(t))));
+check('selftest 声明既有快速自测 + 新离线审计自测', Array.isArray(manifestCap.selftest) && manifestCap.selftest.includes('node verify.mjs --quick') && manifestCap.selftest.includes('node test-config-audit.mjs'), manifestCap.selftest.join(' ; '));
 
 // ---------------------------------------------------------------- 汇总
 const total = results.reduce((sum, g) => sum + g.items.length, 0);

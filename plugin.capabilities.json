@@ -2,9 +2,9 @@
   "schema": "lpcf/1",
   "id": "@local/dsh-wsl",
   "name": "Windows ↔ WSL 双向桥",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "layer": "host",
-  "summary": "在 WSL 执行/回 Windows 执行、路径双向转换与命令镜像、跨端文件搬运（CRLF/BOM/+x）、环境体检与断裂面自愈、.wslconfig/wsl.conf 读写、后台作业与暖会话加速；同源路由 /dsh-wsl/api/*。",
+  "summary": "在 WSL 执行/回 Windows 执行、路径双向转换与命令镜像、跨端文件搬运（CRLF/BOM/+x）、环境体检与断裂面自愈、.wslconfig/wsl.conf 读写与离线只读审计、后台作业与暖会话加速；同源路由 /dsh-wsl/api/*。",
   "entry": {
     "host": "./index.js"
   },
@@ -18,6 +18,7 @@
       "file_bridge",
       "wsl_doctor",
       "wsl_config",
+      "wsl_config_audit",
       "wsl_mirror"
     ],
     "routes": [
@@ -103,6 +104,14 @@
       ]
     },
     {
+      "id": "config-audit",
+      "title": "配置离线审计（纯 JS、只读）：检查 .wslconfig / wsl.conf 的 BOM、行尾、语法、重复键、取值与已知坑，不启动 WSL、不写文件",
+      "status": "stable",
+      "tools": [
+        "wsl_config_audit"
+      ]
+    },
+    {
       "id": "warm-session",
       "title": "常驻暖会话加速与 bench 基准（冷启动 vs 常驻毫秒差）",
       "status": "stable",
@@ -113,7 +122,8 @@
     }
   ],
   "selftest": [
-    "node verify.mjs --quick"
+    "node verify.mjs --quick",
+    "node test-config-audit.mjs"
   ],
   "depends": {
     "runtime": [
@@ -124,7 +134,7 @@
       "wsl.exe + WSL2 发行版（Ubuntu 24.04 实测）"
     ]
   },
-  "degrade": "resilientMount：ctx.inject/webServer.register 失败只记日志并跳过（少工具或少路由，绝不外抛）；未装 WSL 时 wsl_status 明确报「未装」并给安装命令；发行版按 参数→环境变量→wsl -l -q 探测（60s 缓存）→兜底常量 逐级回落；暖会话失败静默回落冷启动并在输出标 warmFallback 原因，不把失败当成功；wsl_sh 超时杀整只进程树；写配置前自动备份。",
+  "degrade": "resilientMount：ctx.inject/webServer.register 失败只记日志并跳过（少工具或少路由，绝不外抛）；未装 WSL 时 wsl_status 明确报「未装」并给安装命令；发行版按 参数→环境变量→wsl -l -q 探测（60s 缓存）→兜底常量 逐级回落；暖会话失败静默回落冷启动并在输出标 warmFallback 原因，不把失败当成功；wsl_sh 超时杀整只进程树；写配置前自动备份；配置离线审计不启动 WSL、不写文件，~/.wslconfig 不存在时按空配置 pass 处理。",
   "docs": [
     "README.md"
   ]

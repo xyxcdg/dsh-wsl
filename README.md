@@ -7,6 +7,8 @@
 两个方向都补齐，并且把「两边看起来一样、实际不一样」的地方（编码、行尾、退出码、路径、9p）
 全部显式处理掉。
 
+> **当前版本 1.1.0**（LPCF 第四轮增量：新增只读离线配置审计工具 `wsl_config_audit` / CLI `config-audit`：纯 JS 检查 `.wslconfig` 与 `wsl.conf` 的 BOM、行尾、语法、重复键、取值与已知坑，不启动 WSL、不写文件）。
+
 > **设计框架 / 模块职责 / 扩展规范 / 演进路线**：见 [docs/FRAMEWORK.md](docs/FRAMEWORK.md)。
 
 ---
